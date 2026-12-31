@@ -1,0 +1,12 @@
+# 依赖与本地产物
+tools/node_modules/
+tools/e2e-*.png
+nul
+
+# 未入库的原始大图（线上与仓库使用压缩后的 assets/stargazer.webp）
+assets/stargazer.png
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+*.log

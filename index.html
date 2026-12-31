@@ -1,0 +1,967 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
+<title>拾星 · Starlight Gathering</title>
+<meta name="theme-color" content="#05070f"/>
+<meta name="description" content="拾星：把散落的星光连成星座的连线消除小游戏"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="拾星"/>
+<link rel="icon" type="image/png" href="assets/icon-180.png"/>
+<link rel="apple-touch-icon" href="assets/icon-180.png"/>
+<style>
+  html,body{margin:0;height:100%;background:#05070f;overflow:hidden;touch-action:none;overscroll-behavior:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;}
+  #wrap{position:fixed;inset:0;background:#05070f;}
+  canvas{display:block;touch-action:none;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   《拾星》 Starlight Gathering —— 单机连线消除
+   规则：同色相邻（八方向）连成星线 ≥3 颗松手消除；
+        直线 ≥5 → 星梭（炸整行整列）；拐角 ≥5 或闭环 → 星爆（炸 3×3）；
+        特殊星被后续星线扫到会连锁引爆；星尘挡住棋盘格，相邻消除震散。
+        星座节点按颜色配额点亮，全部点亮过关；步数用尽未点亮失败。
+   ============================================================ */
+
+/* ---------- 画布与显示 ---------- */
+const W = 390, H = 844;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let DPR = Math.min(2, window.devicePixelRatio || 1), scale = 1, offX = 0, offY = 0;
+
+function resize(){
+  const iw = window.innerWidth, ih = window.innerHeight;
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  cv.width = Math.max(1, Math.round(iw * DPR));
+  cv.height = Math.max(1, Math.round(ih * DPR));
+  cv.style.width = iw + 'px'; cv.style.height = ih + 'px';
+  scale = Math.min(iw / W, ih / H);
+  offX = (iw - W * scale) / 2; offY = (ih - H * scale) / 2;
+}
+resize();
+window.addEventListener('resize', resize);
+
+const nowMs = () => performance.now();
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+const easeOutBack = t => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); };
+const randInt = n => Math.floor(Math.random() * n);
+function shuffleArr(a){ for (let i = a.length - 1; i > 0; i--){ const j = randInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+/* ---------- 字体 ---------- */
+const F_KAI = 'KaiTi,"STKaiti","Kaiti SC","Songti SC","Noto Serif SC",serif';
+const F_SERIF = '"Noto Serif SC","Source Han Serif SC","Songti SC",STZhongsong,"STSong",SimSun,serif';
+const F_SANS = '"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif';
+
+/* ---------- 调色 ---------- */
+const P = [
+  { base:'#3FD9C6', light:'#CBFFF7', dark:'#0E7F78', glow:'80,230,215', name:'青' },
+  { base:'#FFC95C', light:'#FFF3C8', dark:'#A66A12', glow:'255,201,92', name:'金' },
+  { base:'#FF7FB0', light:'#FFD6E6', dark:'#A32E5E', glow:'255,127,176', name:'玫' },
+  { base:'#A98BFF', light:'#E8DEFF', dark:'#4F36B8', glow:'169,139,255', name:'紫' }
+];
+
+/* ---------- 基础绘制工具 ---------- */
+function rr(x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function T(s, x, y, font, fill, align = 'center', ls = 0){
+  ctx.font = font; ctx.fillStyle = fill; ctx.textAlign = align || 'center'; ctx.textBaseline = 'middle';
+  if ('letterSpacing' in ctx) ctx.letterSpacing = (ls || 0) + 'px';
+  ctx.fillText(s, x, y);
+  if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+}
+function sparkle(x, y, r, rgb, a){
+  ctx.save(); ctx.fillStyle = 'rgba(' + rgb + ',' + a + ')';
+  ctx.beginPath();
+  ctx.moveTo(x, y - r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.quadraticCurveTo(x, y, x, y + r);
+  ctx.quadraticCurveTo(x, y, x - r, y);
+  ctx.quadraticCurveTo(x, y, x, y - r);
+  ctx.fill(); ctx.restore();
+}
+function glassPill(x, y, w, h, r){
+  rr(x, y, w, h, r);
+  ctx.fillStyle = 'rgba(10,15,36,0.56)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(233,197,122,0.30)'; ctx.lineWidth = 1; ctx.stroke();
+}
+function gradButton(x, y, w, h, r, label){
+  rr(x, y, w, h, r);
+  const g = ctx.createLinearGradient(x, y, x, y + h);
+  g.addColorStop(0, '#F4D38A'); g.addColorStop(1, '#C99A45');
+  ctx.save(); ctx.shadowColor = 'rgba(240,200,110,0.45)'; ctx.shadowBlur = 14; ctx.fillStyle = g; ctx.fill(); ctx.restore();
+  ctx.strokeStyle = 'rgba(255,246,214,0.65)'; ctx.lineWidth = 1; ctx.stroke();
+  T(label, x + w / 2, y + h / 2 + 1, '500 15px ' + F_SANS, '#2A1D07', 'center', 2);
+}
+function ornamentLine(cx, y, half, color){
+  ctx.save(); ctx.strokeStyle = color || 'rgba(233,197,122,0.5)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(cx - half, y); ctx.lineTo(cx - 10, y); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx + 10, y); ctx.lineTo(cx + half, y); ctx.stroke();
+  ctx.translate(cx, y); ctx.rotate(Math.PI / 4); ctx.fillStyle = 'rgba(233,197,122,0.75)'; ctx.fillRect(-3, -3, 6, 6);
+  ctx.restore();
+}
+
+/* ---------- 星星形状 ---------- */
+function sparkle4Path(R, rot, k){
+  const pts = [];
+  for (let i = 0; i < 4; i++){ const a = rot - Math.PI / 2 + i * Math.PI / 2; pts.push([Math.cos(a) * R, Math.sin(a) * R]); }
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 0; i < 4; i++){
+    const p = pts[i], q = pts[(i + 1) % 4];
+    const cx = (p[0] + q[0]) * 0.5, cy = (p[1] + q[1]) * 0.5;
+    ctx.quadraticCurveTo(cx * k, cy * k, q[0], q[1]);
+  }
+  ctx.closePath();
+}
+function starNPath(n, R, inner, rot){
+  for (let i = 0; i < n * 2; i++){
+    const rad = i % 2 ? R * inner : R;
+    const a = rot - Math.PI / 2 + i * Math.PI / n;
+    const x = Math.cos(a) * rad, y = Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+function pathForColor(color, R){
+  ctx.beginPath();
+  if (color === 0){ sparkle4Path(R * 1.12, 0, 0.26); }
+  else if (color === 1){ starNPath(5, R * 1.05, 0.44, 0); }
+  else if (color === 2){ starNPath(6, R * 1.06, 0.52, 0); }
+  else { sparkle4Path(R * 1.12, 0, 0.26); sparkle4Path(R * 0.78, Math.PI / 4, 0.3); }
+}
+
+/* 一颗星星棋子（发光、渐变、高光、特殊/星尘叠加） */
+function drawPiece(x, y, color, size, o){
+  o = o || {};
+  const C = P[color];
+  ctx.save(); ctx.translate(x, y);
+  if (o.sc != null) ctx.scale(o.sc, o.sc);
+  if (o.rot) ctx.rotate(o.rot);
+
+  if (o.glow !== false){
+    const gr = Math.max(size * 2.15, 30);
+    const gl = ctx.createRadialGradient(0, 0, 1, 0, 0, gr);
+    gl.addColorStop(0, 'rgba(' + C.glow + ',0.34)'); gl.addColorStop(0.45, 'rgba(' + C.glow + ',0.12)'); gl.addColorStop(1, 'rgba(' + C.glow + ',0)');
+    ctx.fillStyle = gl; ctx.beginPath(); ctx.arc(0, 0, gr, 0, 7); ctx.fill();
+  }
+  const lg = ctx.createLinearGradient(-size * 0.7, -size * 0.95, size * 0.55, size * 0.95);
+  lg.addColorStop(0, C.light); lg.addColorStop(0.42, C.base); lg.addColorStop(1, C.dark);
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.55)'; ctx.shadowBlur = Math.max(4, size * 0.45); ctx.shadowOffsetY = Math.max(2, size * 0.22);
+  pathForColor(color, size); ctx.fillStyle = lg; ctx.fill();
+  ctx.restore();
+  pathForColor(color, size); ctx.strokeStyle = 'rgba(255,255,255,0.38)'; ctx.lineWidth = Math.max(0.8, size * 0.06); ctx.stroke();
+  ctx.save(); pathForColor(color, size); ctx.clip();
+  const hg = ctx.createRadialGradient(-size * 0.3, -size * 0.42, 0, -size * 0.2, -size * 0.3, size * 0.72);
+  hg.addColorStop(0, 'rgba(255,255,255,0.55)'); hg.addColorStop(0.5, 'rgba(255,255,255,0.12)'); hg.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = hg; ctx.fillRect(-size * 1.5, -size * 1.5, size * 3, size * 3); ctx.restore();
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.beginPath(); ctx.arc(-size * 0.22, -size * 0.3, Math.max(1.1, size * 0.085), 0, 7); ctx.fill();
+
+  if (o.special === 'bolt'){
+    ctx.save(); ctx.strokeStyle = 'rgba(255,250,230,0.95)'; ctx.lineWidth = 1.4; ctx.shadowColor = 'rgba(255,240,180,0.95)'; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.moveTo(-size * 1.25, 0); ctx.lineTo(size * 1.25, 0); ctx.moveTo(0, -size * 1.25); ctx.lineTo(0, size * 1.25); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.beginPath(); ctx.moveTo(0, -size * 0.4); ctx.lineTo(size * 0.28, 0); ctx.lineTo(0, size * 0.4); ctx.lineTo(-size * 0.28, 0); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  if (o.special === 'boom'){
+    ctx.save(); ctx.strokeStyle = 'rgba(255,214,150,0.95)'; ctx.lineWidth = 1.5; ctx.shadowColor = 'rgba(255,180,90,0.95)'; ctx.shadowBlur = 9;
+    ctx.beginPath(); ctx.arc(0, 0, size * 1.25, 0, Math.PI * 2); ctx.stroke();
+    for (let i = 0; i < 8; i++){
+      const a = i * Math.PI / 4;
+      ctx.beginPath(); ctx.moveTo(Math.cos(a) * size * 0.55, Math.sin(a) * size * 0.55); ctx.lineTo(Math.cos(a) * size * 1.02, Math.sin(a) * size * 1.02); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  if (o.dust){
+    ctx.save();
+    ctx.fillStyle = 'rgba(6,10,24,0.5)'; pathForColor(color, size); ctx.fill();
+    const fg = ctx.createRadialGradient(0, 0, 1, 0, 0, size * 1.42);
+    fg.addColorStop(0, 'rgba(168,186,220,0.92)'); fg.addColorStop(0.55, 'rgba(96,116,160,0.72)'); fg.addColorStop(0.85, 'rgba(70,90,135,0.36)'); fg.addColorStop(1, 'rgba(60,80,125,0)');
+    ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(0, 0, size * 1.42, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    [[-6, -5, 1.1], [4, -8, 1.4], [8, 3, 1.0], [-3, 6, 1.3], [-9, 2, 0.9], [2, 9, 0.8]].forEach(function(d){
+      ctx.beginPath(); ctx.arc(d[0] * size / 15, d[1] * size / 15, d[2] * size / 15, 0, 7); ctx.fill();
+    });
+    ctx.restore();
+  }
+  if (o.selected){
+    ctx.save(); ctx.strokeStyle = 'rgba(255,246,214,0.92)'; ctx.lineWidth = 1.6; ctx.shadowColor = 'rgba(255,236,170,0.9)'; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(0, 0, size * 1.42, 0, 7); ctx.stroke(); ctx.restore();
+  }
+  ctx.restore();
+}
+
+/* ---------- 关卡数据（星图为归一化坐标，colors 为每颗节点所需颜色；数值经 tools/level-check.js 模拟） ----------
+   连线为四方向相邻；星屑目标是 节点数×cost，按颜色分别攒满；dust=开局星尘数 */
+const LEVELS = [
+  { name:'北斗七星', en:'URSA MAJOR · THE BIG DIPPER', hue:0,
+    pts:[[0.07,0.42],[0.14,0.66],[0.32,0.60],[0.40,0.34],[0.58,0.24],[0.78,0.30],[0.96,0.14]],
+    edges:[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[3,0]],
+    colors:[1,0,2,1,3,0,2], cost:4, steps:14, dust:0 },
+  { name:'仙后座', en:'CASSIOPEIA', hue:-10,
+    pts:[[0.06,0.30],[0.28,0.68],[0.50,0.34],[0.72,0.70],[0.94,0.30]],
+    edges:[[0,1],[1,2],[2,3],[3,4]],
+    colors:[0,2,1,2,3], cost:6, steps:14, dust:0 },
+  { name:'猎户座', en:'ORION', hue:12,
+    pts:[[0.24,0.16],[0.76,0.20],[0.40,0.46],[0.54,0.48],[0.68,0.50],[0.22,0.86],[0.82,0.82]],
+    edges:[[0,2],[1,4],[2,3],[3,4],[2,5],[4,6]],
+    colors:[0,1,2,3,1,0,3], cost:5, steps:15, dust:2 },
+  { name:'天鹅座', en:'CYGNUS', hue:-14,
+    pts:[[0.50,0.06],[0.50,0.46],[0.50,0.92],[0.30,0.38],[0.08,0.32],[0.72,0.44],[0.92,0.52]],
+    edges:[[0,1],[1,2],[1,3],[3,4],[1,5],[5,6]],
+    colors:[3,0,1,2,0,3,1], cost:6, steps:15, dust:2 },
+  { name:'天琴座', en:'LYRA', hue:18,
+    pts:[[0.46,0.08],[0.32,0.42],[0.62,0.46],[0.56,0.84],[0.32,0.76]],
+    edges:[[0,1],[1,2],[2,3],[3,4],[4,1]],
+    colors:[2,3,1,0,3], cost:7, steps:13, dust:3 },
+  { name:'天蝎座', en:'SCORPIUS', hue:-6,
+    pts:[[0.08,0.18],[0.20,0.12],[0.34,0.20],[0.46,0.32],[0.54,0.50],[0.64,0.66],[0.76,0.80],[0.90,0.74],[0.94,0.56]],
+    edges:[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8]],
+    colors:[1,2,0,3,1,0,2,1,3], cost:5, steps:14, dust:4 }
+];
+
+/* ---------- 棋盘几何 ---------- */
+const ROWS = 6, COLS = 6, CELL = 52, BX = 39, BY = 190, PIECE_R = 15;
+const DIRS4 = [[-1, 0], [1, 0], [0, -1], [0, 1]];   // 四方向相邻
+const cxOf = c => BX + c * CELL + CELL / 2;
+const cyOf = r => BY + r * CELL + CELL / 2;
+const CHART = { x: 66, y: 552, w: 258, h: 112 };
+const nodePos = i => { const n = G.def.pts[i]; return [CHART.x + n[0] * CHART.w, CHART.y + n[1] * CHART.h]; };
+
+/* ---------- 存档 ---------- */
+const SAVE_KEY = 'shixing_save_v1';
+let save = { unlocked: 1, stars: {}, mute: false };
+try { const raw = localStorage.getItem(SAVE_KEY); if (raw) save = Object.assign(save, JSON.parse(raw)); } catch (e) {}
+function persist(){ try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {} }
+
+/* ---------- 声音（WebAudio 合成，无外部资源） ---------- */
+let AC = null;
+function ac(){ if (!AC){ try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } } return AC; }
+function tone(freq, dur, type, gain, when){
+  if (save.mute) return;
+  const a = ac(); if (!a) return;
+  if (a.state === 'suspended') { try { a.resume(); } catch (e) {} }
+  const t = a.currentTime + (when || 0);
+  const o = a.createOscillator(), g = a.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(gain || 0.04, t + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(a.destination); o.start(t); o.stop(t + dur + 0.03);
+}
+function sfxPick(n){ tone(430 + n * 42, 0.06, 'sine', 0.018); }
+function sfxClear(L, specials){
+  const scale = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66];
+  const k = Math.min(L, 6);
+  for (let i = 0; i < k; i++) tone(scale[i], 0.16, 'triangle', 0.034, i * 0.045);
+  if (specials){ tone(196, 0.35, 'sawtooth', 0.028); tone(98, 0.4, 'sine', 0.04); }
+}
+function sfxLit(){ tone(1046.5, 0.24, 'sine', 0.03); tone(1568, 0.3, 'sine', 0.02, 0.08); }
+function sfxWin(){ [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((f, i) => tone(f, 0.5, 'triangle', 0.04, i * 0.11)); }
+function sfxFail(){ tone(196, 0.5, 'sine', 0.05); tone(146.8, 0.7, 'sine', 0.05, 0.18); }
+
+/* ---------- 游戏状态 ---------- */
+const G = {
+  screen: 'home',
+  levelIdx: -1, def: null,
+  grid: [], steps: 0, stepsTotal: 0, dustCol: [0, 0, 0, 0],
+  nodes: [],
+  chain: [], dragging: false, pid: null,
+  busy: false,
+  overlay: null,
+  particles: [], rings: [], floats: [], toast: null,
+  buttons: [], cards: []
+};
+
+function toast(text, dur){ G.toast = { text: text, t0: nowMs(), dur: dur || 1800 }; }
+
+/* ---------- 棋盘逻辑 ---------- */
+function newBoard(dustCount){
+  let g;
+  do {
+    g = [];
+    for (let r = 0; r < ROWS; r++){
+      const row = [];
+      for (let c = 0; c < COLS; c++){
+        row.push({ color: randInt(4), special: null, dust: false, anim: null, rot: (Math.random() - 0.5) * 0.3 });
+      }
+      g.push(row);
+    }
+  } while (!hasMoveOn(g));
+  if (dustCount > 0){
+    const cells = [];
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) cells.push([r, c]);
+    shuffleArr(cells);
+    for (let i = 0; i < Math.min(dustCount, cells.length); i++) g[cells[i][0]][cells[i][1]].dust = true;
+  }
+  return g;
+}
+function hasMoveOn(g){
+  const seen = Array.from({ length: ROWS }, () => Array(COLS).fill(false));
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++){
+    const cell = g[r][c];
+    if (seen[r][c] || !cell || cell.dust) continue;
+    const col = cell.color, stack = [[r, c]], cnt = { n: 0 };
+    seen[r][c] = true;
+    while (stack.length){
+      const p = stack.pop(); cnt.n++;
+      for (const d of DIRS4){
+        const nr = p[0] + d[0], nc = p[1] + d[1];
+        if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS || seen[nr][nc]) continue;
+        const nb = g[nr][nc];
+        if (!nb || nb.dust || nb.color !== col) continue;
+        seen[nr][nc] = true; stack.push([nr, nc]);
+      }
+    }
+    if (cnt.n >= 3) return true;
+  }
+  return false;
+}
+function collapseRefill(){
+  const t = nowMs();
+  for (let c = 0; c < COLS; c++){
+    let write = ROWS - 1;
+    for (let r = ROWS - 1; r >= 0; r--){
+      const o = G.grid[r][c];
+      if (!o) continue;
+      if (r !== write){
+        G.grid[write][c] = o; G.grid[r][c] = null;
+        o.anim = { fx: 0, fy: (r - write) * CELL, t0: t + 20, dur: 240 + Math.min(140, (write - r) * 40), kind: 'fall' };
+      }
+      write--;
+    }
+    let spawn = 0;
+    for (let r = write; r >= 0; r--){
+      G.grid[r][c] = { color: randInt(4), special: null, dust: false, rot: (Math.random() - 0.5) * 0.3,
+        anim: { fx: 0, fy: -(r + spawn + 1) * CELL - 10, t0: t + 30, dur: 260 + spawn * 38, kind: 'fall' } };
+      spawn++;
+    }
+  }
+}
+function shuffleBoard(){
+  let guard = 0;
+  do {
+    const cells = [];
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++){
+      const o = G.grid[r][c]; if (o && !o.dust && !o.special) cells.push(o);
+    }
+    const cols = cells.map(o => o.color);
+    shuffleArr(cols);
+    cells.forEach((o, i) => { o.color = cols[i]; });
+  } while (!hasMoveOn(G.grid) && guard++ < 80);
+  const t = nowMs();
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++){
+    const o = G.grid[r][c]; if (o) o.anim = { fx: 0, fy: 0, t0: t, dur: 260, kind: 'pop' };
+  }
+}
+
+/* ---------- 进度与节点 ---------- */
+function progressInfo(){
+  let got = 0, need = 0, lit = 0;
+  for (const n of G.nodes){
+    need += n.quota;
+    const before = n.threshold - n.quota;
+    got += Math.max(0, Math.min(n.quota, G.dustCol[n.color] - before));
+    if (n.lit) lit++;
+  }
+  return { got: got, need: need, lit: lit };
+}
+function updateNodes(){
+  let newly = false;
+  const now = nowMs();
+  for (const n of G.nodes){
+    if (!n.lit && G.dustCol[n.color] >= n.threshold){
+      n.lit = true; newly = true;
+      const p = nodePos(n.i);
+      G.rings.push({ kind: 'ring', x: p[0], y: p[1], color: n.color, t0: now, dur: 520, r0: 4, r1: 26, lw: 2 });
+    }
+  }
+  if (newly) sfxLit();
+  return newly;
+}
+
+/* ---------- 消除结算 ---------- */
+function resolveChain(chain){
+  const now = nowMs();
+  const L = chain.length;
+  const chainColor = G.grid[chain[0].r][chain[0].c].color;
+  const straight = chain.every(p => p.r === chain[0].r) || chain.every(p => p.c === chain[0].c) || chain.every(p => Math.abs(p.r - chain[0].r) === Math.abs(p.c - chain[0].c));
+  const closed = L >= 4 && Math.max(Math.abs(chain[0].r - chain[L - 1].r), Math.abs(chain[0].c - chain[L - 1].c)) === 1;
+  let newSpecial = null;
+  if (straight && L >= 5) newSpecial = 'bolt';
+  else if ((!straight && L >= 5) || closed) newSpecial = 'boom';
+
+  const keyOf = p => p.r * COLS + p.c;
+  const rOf = k => Math.floor(k / COLS), cOf = k => k % COLS;
+  const keepKey = newSpecial ? keyOf(chain[L - 1]) : -1;
+
+  const clearSet = new Set(); chain.forEach(p => clearSet.add(keyOf(p)));
+  const triggered = new Set(); const trigQ = [];
+  for (const p of chain){
+    const cell = G.grid[p.r][p.c];
+    if (cell && cell.special && !triggered.has(keyOf(p))){ triggered.add(keyOf(p)); trigQ.push({ r: p.r, c: p.c, special: cell.special, color: cell.color }); }
+  }
+  let guard = 0;
+  while (guard++ < 80){
+    let added = false;
+    while (trigQ.length){
+      const t = trigQ.pop(); const px = cxOf(t.c), py = cyOf(t.r);
+      if (t.special === 'bolt'){
+        G.rings.push({ kind: 'beam', x: px, y: py, color: t.color, t0: now, dur: 430 });
+        for (let i = 0; i < ROWS; i++){ const k = i * COLS + t.c; if (!clearSet.has(k)){ clearSet.add(k); added = true; } }
+        for (let j = 0; j < COLS; j++){ const k = t.r * COLS + j; if (!clearSet.has(k)){ clearSet.add(k); added = true; } }
+      } else {
+        G.rings.push({ kind: 'ring', x: px, y: py, color: 1, t0: now, dur: 460, r0: 6, r1: 78, lw: 3 });
+        for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++){
+          const rr0 = t.r + dr, cc = t.c + dc;
+          if (rr0 < 0 || rr0 >= ROWS || cc < 0 || cc >= COLS) continue;
+          const k = rr0 * COLS + cc; if (!clearSet.has(k)){ clearSet.add(k); added = true; }
+        }
+      }
+    }
+    if (!added) break;
+    for (const k of Array.from(clearSet)){
+      const r = rOf(k), c = cOf(k); const cell = G.grid[r][c];
+      if (cell && cell.special && !triggered.has(k)){ triggered.add(k); trigQ.push({ r: r, c: c, special: cell.special, color: cell.color }); }
+    }
+  }
+
+  const toClear = []; const breakDust = new Set();
+  for (const k of clearSet){
+    if (k === keepKey) continue;
+    const r = rOf(k), c = cOf(k); const cell = G.grid[r][c]; if (!cell) continue;
+    if (cell.dust){ breakDust.add(k); continue; }
+    toClear.push({ r: r, c: c, cell: cell });
+  }
+  for (const t of toClear){
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++){
+      const nr = t.r + dr, nc = t.c + dc;
+      if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
+      const k = nr * COLS + nc; if (k === keepKey) continue;
+      const cell = G.grid[nr][nc]; if (cell && cell.dust && !clearSet.has(k)) breakDust.add(k);
+    }
+  }
+
+  const gain = [0, 0, 0, 0];
+  for (const t of toClear) gain[t.cell.color] += 1;
+  gain[chainColor] += Math.max(0, L - 3);
+  const totalGain = gain[0] + gain[1] + gain[2] + gain[3];
+
+  for (const t of toClear){
+    const x = cxOf(t.c), y = cyOf(t.r);
+    spawnBurst(x, y, t.cell.color, t.cell.special ? 14 : 9);
+    G.rings.push({ kind: 'ring', x: x, y: y, color: t.cell.color, t0: now, dur: 360, r0: 6, r1: 34, lw: 2 });
+  }
+  for (const k of breakDust){
+    const r = rOf(k), c = cOf(k); const cell = G.grid[r][c]; if (!cell) continue;
+    cell.dust = false;
+    const x = cxOf(c), y = cyOf(r);
+    G.rings.push({ kind: 'ring', x: x, y: y, color: 1, t0: now, dur: 340, r0: 8, r1: 30, lw: 1.6 });
+    for (let i = 0; i < 7; i++) G.particles.push({ x: x, y: y, vx: (Math.random() - 0.5) * 90, vy: (Math.random() - 0.5) * 90 - 20, g: 60, t0: now, dur: 520 + Math.random() * 220, r: 1.4 + Math.random() * 1.6, color: -1 });
+  }
+  for (const t of toClear) G.grid[t.r][t.c] = null;
+  if (newSpecial){
+    const r = chain[L - 1].r, c = chain[L - 1].c;
+    G.grid[r][c] = { color: chainColor, special: newSpecial, dust: false, rot: 0, anim: { fx: 0, fy: 0, t0: now, dur: 300, kind: 'pop' } };
+    G.rings.push({ kind: 'ring', x: cxOf(c), y: cyOf(r), color: chainColor, t0: now, dur: 480, r0: 8, r1: 44, lw: 2.4 });
+    G.floats.push({ x: cxOf(c), y: cyOf(r) - 18, text: newSpecial === 'bolt' ? '星梭' : '星爆', t0: now, dur: 900, color: newSpecial === 'bolt' ? '#FFF0C2' : '#FFD8A8' });
+  }
+  collapseRefill();
+  G.steps -= 1;
+  for (let i = 0; i < 4; i++) G.dustCol[i] += gain[i];
+  G.floats.push({ x: cxOf(chain[Math.floor(L / 2)].c), y: cyOf(chain[Math.floor(L / 2)].r) - 24, text: '+' + totalGain, t0: now, dur: 900, color: '#FFE9B0' });
+  updateNodes();
+  sfxClear(L, triggered.size);
+  G.busy = true; G.chain = []; G.dragging = false;
+  setTimeout(function(){ G.busy = false; afterMove(); }, 360);
+}
+function afterMove(){
+  if (G.overlay) return;
+  if (G.nodes.every(n => n.lit)){
+    const sLeft = G.steps;
+    const stars = sLeft >= Math.ceil(G.stepsTotal * 0.2) ? 3 : (sLeft >= 1 ? 2 : 1);
+    G.overlay = { type: 'win', stars: stars };
+    save.stars[G.levelIdx] = Math.max(save.stars[G.levelIdx] || 0, stars);
+    save.unlocked = Math.max(save.unlocked, Math.min(LEVELS.length, G.levelIdx + 2));
+    persist();
+    sfxWin();
+    return;
+  }
+  if (G.steps <= 0){ G.overlay = { type: 'fail' }; sfxFail(); return; }
+  if (!hasMoveOn(G.grid)){ shuffleBoard(); toast('星移 · 棋盘重新排列', 1800); }
+}
+function spawnBurst(x, y, color, n){
+  const now = nowMs();
+  for (let i = 0; i < n; i++){
+    const a = Math.random() * Math.PI * 2, sp = 40 + Math.random() * 150;
+    G.particles.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 30, g: 160, t0: now, dur: 440 + Math.random() * 300, r: 1.2 + Math.random() * 2.2, color: color });
+  }
+}
+
+/* ---------- 关卡启动 ---------- */
+function startLevel(idx){
+  const def = LEVELS[idx];
+  G.screen = 'play'; G.levelIdx = idx; G.def = def;
+  G.steps = def.steps; G.stepsTotal = def.steps;
+  G.dustCol = [0, 0, 0, 0];
+  G.nodes = def.pts.map(function(_, i){ return { i: i, color: def.colors[i], quota: def.cost, lit: false, threshold: 0 }; });
+  const cnt = {};
+  G.nodes.forEach(function(n){ const k = cnt[n.color] || 0; n.threshold = def.cost * (k + 1); cnt[n.color] = k + 1; });
+  G.grid = newBoard(def.dust);
+  const t = nowMs() + 140;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++){
+    const o = G.grid[r][c]; o.anim = { fx: 0, fy: -(ROWS - r + 1) * CELL, t0: t + (c * 3 + r) * 14, dur: 420, kind: 'fall' };
+  }
+  G.overlay = null; G.chain = []; G.dragging = false; G.pid = null; G.busy = false;
+  G.particles = []; G.rings = []; G.floats = []; G.toast = null;
+  const hint = def.dust > 0 ? '星尘遮住的星不可选 · 旁边消一次便震散'
+    : (idx === 0 ? '同色相邻连成星线 · 松手消除' : '连成直线 5 颗得星梭 · 拐角或闭环得星爆');
+  toast(hint, 3200);
+}
+
+/* ---------- 背景插画与星点 ---------- */
+const bg = new Image(); let bgReady = false;
+bg.onload = function(){ bgReady = true; };
+bg.src = 'assets/stargazer.webp';
+const MOTES = [];
+for (let i = 0; i < 26; i++) MOTES.push({ x: Math.random() * W, y: Math.random() * H * 0.62, r: 1.6 + Math.random() * 2.6, a: 0.2 + Math.random() * 0.45, s: 0.6 + Math.random() * 1.4, p: Math.random() * 6.283 });
+
+function drawCover(img){
+  const s = Math.max(W / img.width, H / img.height);
+  const w = img.width * s, h = img.height * s;
+  ctx.drawImage(img, (W - w) / 2, (H - h) / 2, w, h);
+}
+function drawBackground(now){
+  if (bgReady){
+    ctx.save();
+    const hue = (G.screen === 'play' && G.def) ? (G.def.hue || 0) : 0;
+    if (hue && 'filter' in ctx) ctx.filter = 'hue-rotate(' + hue + 'deg) saturate(1.05)';
+    drawCover(bg);
+    ctx.restore();
+  } else {
+    const g0 = ctx.createLinearGradient(0, 0, 0, H);
+    g0.addColorStop(0, '#070b20'); g0.addColorStop(1, '#0d0b2a');
+    ctx.fillStyle = g0; ctx.fillRect(0, 0, W, H);
+  }
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  if (G.screen === 'home'){
+    g.addColorStop(0, 'rgba(4,8,22,0.62)'); g.addColorStop(0.45, 'rgba(4,8,22,0.52)'); g.addColorStop(1, 'rgba(3,6,16,0.88)');
+  } else {
+    g.addColorStop(0, 'rgba(4,8,22,0.66)'); g.addColorStop(0.35, 'rgba(4,8,22,0.5)'); g.addColorStop(1, 'rgba(3,6,16,0.82)');
+  }
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  for (const m of MOTES){
+    const a = m.a * (0.45 + 0.55 * Math.sin(now * 0.001 * m.s + m.p));
+    if (a > 0.02) sparkle(m.x, m.y, m.r, '255,246,220', a);
+  }
+  ctx.restore();
+}
+
+/* ---------- 星座图绘制 ---------- */
+function drawChart(def, box, states, now){
+  const pts = def.pts.map(function(p){ return [box.x + p[0] * box.w, box.y + p[1] * box.h]; });
+  for (const e of def.edges){
+    const a = e[0], b = e[1], lit = states[a] && states[b];
+    ctx.save();
+    ctx.strokeStyle = lit ? 'rgba(255,214,130,0.9)' : 'rgba(233,197,122,0.28)';
+    ctx.lineWidth = lit ? 1.7 : 1;
+    if (lit){ ctx.shadowColor = 'rgba(255,190,90,0.9)'; ctx.shadowBlur = 8; }
+    ctx.beginPath(); ctx.moveTo(pts[a][0], pts[a][1]); ctx.lineTo(pts[b][0], pts[b][1]); ctx.stroke();
+    ctx.restore();
+  }
+  pts.forEach(function(p, i){
+    const x = p[0], y = p[1], color = def.colors[i], C = P[color];
+    if (states[i]){
+      const g = ctx.createRadialGradient(x, y, 0, x, y, 18);
+      g.addColorStop(0, 'rgba(' + C.glow + ',0.5)'); g.addColorStop(1, 'rgba(' + C.glow + ',0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, 18, 0, 7); ctx.fill();
+      drawPiece(x, y, color, 8.5, { glow: false });
+    } else {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = 'rgba(8,12,28,0.75)'; ctx.fillRect(-4.4, -4.4, 8.8, 8.8);
+      ctx.strokeStyle = C.base; ctx.globalAlpha = 0.85; ctx.lineWidth = 1.3; ctx.strokeRect(-4.4, -4.4, 8.8, 8.8);
+      ctx.restore();
+      ctx.fillStyle = C.base; ctx.beginPath(); ctx.arc(x, y, 1.4, 0, 7); ctx.fill();
+    }
+  });
+}
+function drawMiniConstellation(def, box, unlocked){
+  const pts = def.pts.map(function(p){ return [box.x + p[0] * box.w, box.y + p[1] * box.h]; });
+  ctx.save();
+  ctx.strokeStyle = unlocked ? 'rgba(233,197,122,0.45)' : 'rgba(233,197,122,0.16)'; ctx.lineWidth = 1;
+  for (const e of def.edges){
+    ctx.beginPath(); ctx.moveTo(pts[e[0]][0], pts[e[0]][1]); ctx.lineTo(pts[e[1]][0], pts[e[1]][1]); ctx.stroke();
+  }
+  ctx.restore();
+  pts.forEach(function(p, i){
+    if (unlocked){
+      const C = P[def.colors[i]];
+      ctx.fillStyle = C.base; ctx.globalAlpha = 0.95;
+      ctx.beginPath(); ctx.arc(p[0], p[1], 2.6, 0, 7); ctx.fill(); ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = 'rgba(200,210,235,0.3)'; ctx.beginPath(); ctx.arc(p[0], p[1], 2, 0, 7); ctx.fill();
+    }
+  });
+}
+
+/* ---------- 特效绘制 ---------- */
+function drawEffects(now){
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  for (const e of G.rings){
+    const p = clamp((now - e.t0) / e.dur, 0, 1); if (p >= 1) continue;
+    const C = P[e.color] || P[1];
+    if (e.kind === 'ring'){
+      const r = e.r0 + (e.r1 - e.r0) * easeOutCubic(p);
+      ctx.strokeStyle = 'rgba(' + C.glow + ',' + ((1 - p) * 0.9) + ')'; ctx.lineWidth = e.lw || 2;
+      ctx.beginPath(); ctx.arc(e.x, e.y, r, 0, 7); ctx.stroke();
+    } else if (e.kind === 'beam'){
+      const a = 1 - p; const lw = 3 + (1 - p) * 3;
+      ctx.strokeStyle = 'rgba(' + C.glow + ',' + (a * 0.9) + ')'; ctx.lineWidth = lw;
+      ctx.beginPath(); ctx.moveTo(BX, e.y); ctx.lineTo(BX + COLS * CELL, e.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(e.x, BY); ctx.lineTo(e.x, BY + ROWS * CELL); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,' + (a * 0.85) + ')'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(BX, e.y); ctx.lineTo(BX + COLS * CELL, e.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(e.x, BY); ctx.lineTo(e.x, BY + ROWS * CELL); ctx.stroke();
+    }
+  }
+  for (const p of G.particles){
+    const t = (now - p.t0) / 1000; const q = (now - p.t0) / p.dur; if (q >= 1) continue;
+    const x = p.x + p.vx * t, y = p.y + p.vy * t + 0.5 * p.g * t * t;
+    const a = Math.pow(1 - q, 1.4);
+    if (p.color >= 0){
+      const C = P[p.color];
+      ctx.fillStyle = 'rgba(' + C.glow + ',' + a + ')';
+      ctx.beginPath(); ctx.arc(x, y, Math.max(0.4, p.r * (1 - q * 0.4)), 0, 7); ctx.fill();
+    } else {
+      ctx.fillStyle = 'rgba(190,205,230,' + (a * 0.8) + ')';
+      ctx.beginPath(); ctx.arc(x, y, p.r, 0, 7); ctx.fill();
+    }
+  }
+  ctx.restore();
+  for (const f of G.floats){
+    const p = clamp((now - f.t0) / f.dur, 0, 1); if (p >= 1) continue;
+    const a = p < 0.15 ? p / 0.15 : (p > 0.7 ? (1 - p) / 0.3 : 1);
+    T(f.text, f.x, f.y - 24 * easeOutCubic(p), '500 15px ' + F_SANS, f.color, 'center', 1);
+  }
+  if (G.rings.length) G.rings = G.rings.filter(e => now - e.t0 < e.dur + 60);
+  if (G.particles.length) G.particles = G.particles.filter(p => now - p.t0 < p.dur + 40);
+  if (G.floats.length) G.floats = G.floats.filter(f => now - f.t0 < f.dur + 60);
+}
+
+/* ---------- 选关界面 ---------- */
+function drawHome(now){
+  G.buttons = []; G.cards = [];
+  T('拾星', 195, 96, '50px ' + F_KAI, '#F8EFD8', 'center', 8);
+  T('S T A R L I G H T   G A T H E R I N G', 195, 130, '9px ' + F_SERIF, '#ABB8DE', 'center', 1.5);
+  ornamentLine(195, 148, 128);
+  let litCount = 0, totalStars = 0;
+  for (let i = 0; i < LEVELS.length; i++){ const s = save.stars[i] || 0; if (s > 0) litCount++; totalStars += s; }
+  T('已点亮 ' + litCount + ' / ' + LEVELS.length + ' 个星座  ·  ★ ' + totalStars + ' / ' + (LEVELS.length * 3), 195, 170, '11.5px ' + F_SANS, '#C7D3F2', 'center', 1);
+
+  const cols = [38, 202], rows = [192, 350, 508], cw = 150, ch = 148;
+  for (let i = 0; i < LEVELS.length; i++){
+    const def = LEVELS[i];
+    const x = cols[i % 2], y = rows[Math.floor(i / 2)];
+    const unlocked = i < save.unlocked, stars = save.stars[i] || 0;
+    rr(x, y, cw, ch, 18);
+    ctx.fillStyle = unlocked ? 'rgba(12,18,44,0.62)' : 'rgba(10,14,30,0.52)'; ctx.fill();
+    ctx.strokeStyle = unlocked ? 'rgba(233,197,122,0.42)' : 'rgba(255,255,255,0.1)'; ctx.lineWidth = 1.1; ctx.stroke();
+    drawMiniConstellation(def, { x: x + 12, y: y + 14, w: cw - 24, h: 68 }, unlocked);
+    T('第 ' + (i + 1) + ' 幕', x + cw / 2, y + 96, '9.5px ' + F_SANS, '#8FA2CF', 'center', 2);
+    T(def.name, x + cw / 2, y + 113, '17px ' + F_KAI, unlocked ? '#F3E9CF' : 'rgba(243,233,207,0.35)', 'center', 2);
+    if (unlocked){
+      for (let j = 0; j < 3; j++) drawStarIcon(x + cw / 2 + (j - 1) * 22, y + 131, 7.4, j < stars);
+    } else {
+      T('未解锁', x + cw / 2, y + 131, '10px ' + F_SANS, 'rgba(190,200,230,0.4)', 'center', 2);
+    }
+    G.cards.push({ x: x, y: y, w: cw, h: ch, idx: i });
+  }
+  T('单机 · 不联网 · 进度自动保存在本机', 195, 806, '10px ' + F_SANS, 'rgba(190,200,230,0.5)', 'center', 1);
+}
+function drawStarIcon(x, y, size, on){
+  ctx.save(); ctx.translate(x, y);
+  ctx.beginPath(); starNPath(5, size, 0.45, 0);
+  if (on){
+    const g = ctx.createLinearGradient(0, -size, 0, size); g.addColorStop(0, '#FFE9B0'); g.addColorStop(1, '#D9A548');
+    ctx.fillStyle = g; ctx.shadowColor = 'rgba(255,205,110,0.7)'; ctx.shadowBlur = 6; ctx.fill(); ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(255,248,220,0.8)'; ctx.lineWidth = 0.8; ctx.stroke();
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,0.04)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1; ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* ---------- 游戏界面 ---------- */
+function drawPlay(now){
+  const def = G.def;
+  glassPill(16, 40, 78, 32, 16); T('‹ 星图', 55, 57, '12.5px ' + F_SANS, '#CBD6F5', 'center', 1);
+  glassPill(334, 40, 40, 32, 16); T(save.mute ? '静' : '♪', 354, 56, '15px ' + F_KAI, save.mute ? '#8FA0C8' : '#EBD9A8', 'center', 0);
+  G.buttons.push({ x: 16, y: 40, w: 78, h: 32, id: 'back' });
+  G.buttons.push({ x: 334, y: 40, w: 40, h: 32, id: 'mute' });
+
+  T(def.name, 195, 59, '25px ' + F_KAI, '#F7EED6', 'center', 3);
+  T(def.en, 195, 83, '9px ' + F_SERIF, '#A9B6DD', 'center', 2.2);
+
+  const inf = progressInfo();
+  rr(70, 96, 250, 24, 12); ctx.fillStyle = 'rgba(10,16,40,0.6)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(233,197,122,0.28)'; ctx.lineWidth = 1; ctx.stroke();
+  const pw = Math.max(4, (250 - 6) * Math.min(1, inf.got / Math.max(1, inf.need)));
+  rr(73, 99, pw, 18, 9);
+  const pg = ctx.createLinearGradient(70, 0, 320, 0); pg.addColorStop(0, '#3FD9C6'); pg.addColorStop(0.6, '#9FE3C9'); pg.addColorStop(1, '#F3CC7E');
+  ctx.fillStyle = pg; ctx.fill();
+  T('星屑 ' + inf.got + ' / ' + inf.need, 195, 108, '400 12px ' + F_SANS, '#F2F6FF', 'center', 1);
+
+  const pips = G.stepsTotal, sp = 11, wTot = (pips - 1) * sp;
+  const startX = 195 - (wTot + 36) / 2 + 36;
+  T('步数', startX - 10, 142, '11px ' + F_SANS, '#9FB0DA', 'right', 1);
+  for (let i = 0; i < pips; i++){
+    const x = startX + i * sp, on = i < G.steps;
+    ctx.beginPath(); ctx.arc(x, 142, 3, 0, 7);
+    ctx.fillStyle = on ? (G.steps <= 2 ? '#FF9C7C' : 'rgba(255,206,120,0.95)') : 'rgba(255,255,255,0.15)';
+    ctx.fill();
+  }
+
+  rr(26, 172, 338, 342, 22); ctx.fillStyle = 'rgba(9,14,34,0.52)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(233,197,122,0.26)'; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,0.045)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(195, 346, 118, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.arc(195, 346, 152, 0, 7); ctx.stroke(); ctx.restore();
+
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++){
+    const cell = G.grid[r][c]; if (!cell) continue;
+    let x = cxOf(c), y = cyOf(r), sc = 1;
+    if (cell.anim){
+      const p = clamp((now - cell.anim.t0) / cell.anim.dur, 0, 1);
+      if (cell.anim.kind === 'pop'){ sc = 0.55 + 0.45 * easeOutBack(p); }
+      else { const e = easeOutCubic(p); x += cell.anim.fx * (1 - e); y += cell.anim.fy * (1 - e); }
+      if (p >= 1) cell.anim = null;
+    }
+    const inChain = G.chain.some(function(q){ return q.r === r && q.c === c; });
+    if (inChain) sc *= 1.12;
+    drawPiece(x, y, cell.color, PIECE_R, { special: cell.special, dust: cell.dust, selected: inChain, rot: cell.rot, sc: sc });
+  }
+
+  if (G.dragging && G.chain.length >= 1){
+    const pts = G.chain.map(function(q){ return [cxOf(q.c), cyOf(q.r)]; });
+    ctx.save(); ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(255,242,196,0.95)'; ctx.lineWidth = G.chain.length >= 3 ? 3 : 2.2;
+    ctx.shadowColor = 'rgba(255,226,150,0.95)'; ctx.shadowBlur = 12;
+    ctx.beginPath(); pts.forEach(function(p, i){ i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); }); ctx.stroke();
+    ctx.shadowBlur = 0; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = G.chain.length >= 3 ? 1.2 : 0.9; ctx.stroke();
+    ctx.restore();
+    if (G.chain.length >= 2){
+      const last = pts[pts.length - 1];
+      T('+' + G.chain.length, last[0], last[1] - 26, '500 14px ' + F_SANS, '#FFE9B0', 'center', 1);
+    }
+  }
+
+  drawEffects(now);
+
+  T('目标星座', 195, 538, '11px ' + F_SANS, '#9FB0DA', 'center', 2);
+  drawChart(def, CHART, G.nodes.map(function(n){ return n.lit; }), now);
+  const litCount = G.nodes.filter(function(n){ return n.lit; }).length;
+  T('点亮 ' + litCount + ' / ' + G.nodes.length + ' 颗', 195, 684, '11.5px ' + F_SANS, '#B9C6E8', 'center', 1);
+
+  glassPill(47, 770, 296, 36, 18);
+  T('滑动连起同色星光 · 松手消除', 195, 789, '12px ' + F_SANS, '#CBD6F5', 'center', 1);
+}
+
+/* ---------- 结算浮层 ---------- */
+function drawOverlay(now){
+  if (!G.overlay) return;
+  G.buttons = [];
+  ctx.fillStyle = 'rgba(3,6,16,0.74)'; ctx.fillRect(0, 0, W, H);
+  const o = G.overlay;
+  if (o.type === 'win'){
+    rr(36, 168, 318, 486, 26); ctx.fillStyle = 'rgba(12,18,42,0.9)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(233,197,122,0.55)'; ctx.lineWidth = 1.3; ctx.stroke();
+    rr(43, 175, 304, 472, 20); ctx.strokeStyle = 'rgba(255,255,255,0.07)'; ctx.lineWidth = 1; ctx.stroke();
+    T('星座已点亮', 195, 204, '12px ' + F_SANS, '#E8C983', 'center', 4);
+    T(G.def.name, 195, 238, '32px ' + F_KAI, '#F8EFD9', 'center', 4);
+    T(G.def.en, 195, 264, '9px ' + F_SERIF, '#A9B6DD', 'center', 2.2);
+    drawChart(G.def, { x: 78, y: 288, w: 234, h: 126 }, G.nodes.map(function(){ return true; }), now);
+    for (let i = 0; i < 3; i++) drawStarIcon(195 + (i - 1) * 42, 458, 16, i < o.stars);
+    T('步数结余 ' + G.steps + ' 步', 195, 496, '12px ' + F_SANS, '#C7D3F2', 'center', 1);
+    if (G.levelIdx + 1 < LEVELS.length){
+      gradButton(70, 524, 250, 46, 23, '下一星座  ›');
+      G.buttons.push({ x: 70, y: 524, w: 250, h: 46, id: 'next' });
+    } else {
+      gradButton(70, 524, 250, 46, 23, '全部点亮 · 回到星图');
+      G.buttons.push({ x: 70, y: 524, w: 250, h: 46, id: 'homeFromOverlay' });
+    }
+    glassPill(70, 582, 250, 42, 21);
+    T('回到星图', 195, 603, '13px ' + F_SANS, '#E9D9B0', 'center', 2);
+    G.buttons.push({ x: 70, y: 582, w: 250, h: 42, id: 'homeFromOverlay' });
+  } else {
+    rr(45, 258, 300, 296, 24); ctx.fillStyle = 'rgba(12,18,42,0.9)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(233,197,122,0.45)'; ctx.lineWidth = 1.2; ctx.stroke();
+    T('星座隐去了…', 195, 306, '26px ' + F_KAI, '#F3E9CF', 'center', 3);
+    T('步数用尽，星光还没连成', 195, 340, '12px ' + F_SANS, '#A9B6DD', 'center', 1);
+    const inf = progressInfo();
+    T('还差 ' + Math.max(0, inf.need - inf.got) + ' 颗星屑', 195, 372, '15px ' + F_KAI, '#F0C983', 'center', 1);
+    gradButton(75, 404, 240, 46, 23, '再试一次');
+    G.buttons.push({ x: 75, y: 404, w: 240, h: 46, id: 'retry' });
+    glassPill(75, 460, 240, 42, 21);
+    T('回到星图', 195, 481, '13px ' + F_SANS, '#E9D9B0', 'center', 2);
+    G.buttons.push({ x: 75, y: 460, w: 240, h: 42, id: 'homeFromOverlay' });
+  }
+}
+function drawToast(now){
+  if (!G.toast) return;
+  const p = (now - G.toast.t0) / G.toast.dur; if (p >= 1){ G.toast = null; return; }
+  const a = p < 0.12 ? p / 0.12 : (p > 0.8 ? (1 - p) / 0.2 : 1);
+  ctx.save(); ctx.globalAlpha = a;
+  ctx.font = '12px ' + F_SANS; const tw = ctx.measureText(G.toast.text).width;
+  rr(195 - tw / 2 - 16, 722, tw + 32, 30, 15); ctx.fillStyle = 'rgba(8,12,28,0.82)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(233,197,122,0.32)'; ctx.lineWidth = 1; ctx.stroke();
+  T(G.toast.text, 195, 737, '12px ' + F_SANS, '#E9E2CC', 'center', 0.5);
+  ctx.restore();
+}
+
+/* ---------- 按钮交互 ---------- */
+function handleButton(id){
+  if (id === 'back' || id === 'home' || id === 'homeFromOverlay'){ G.screen = 'home'; G.overlay = null; G.chain = []; G.dragging = false; tone(300, 0.06, 'sine', 0.03); }
+  else if (id === 'mute'){ save.mute = !save.mute; persist(); tone(600, 0.06, 'sine', 0.03); }
+  else if (id === 'next'){ if (G.levelIdx + 1 < LEVELS.length) startLevel(G.levelIdx + 1); else { G.screen = 'home'; G.overlay = null; } }
+  else if (id === 'retry'){ startLevel(G.levelIdx); }
+}
+
+/* ---------- 输入 ---------- */
+function toLogical(e){
+  const rect = cv.getBoundingClientRect();
+  return { x: (e.clientX - rect.left - offX) / scale, y: (e.clientY - rect.top - offY) / scale };
+}
+function inRect(p, b){ return p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h; }
+function cellFromPoint(x, y){
+  const c = Math.floor((x - BX) / CELL), r = Math.floor((y - BY) / CELL);
+  if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return null;
+  return { r: r, c: c };
+}
+function onDown(e){
+  if (AC && AC.state === 'suspended'){ try { AC.resume(); } catch (err) {} }
+  const p = toLogical(e);
+  if (G.overlay){
+    for (const b of G.buttons) if (inRect(p, b)){ handleButton(b.id); return; }
+    return;
+  }
+  if (G.screen === 'home'){
+    for (const card of G.cards){
+      if (inRect(p, card)){
+        if (card.idx < save.unlocked) startLevel(card.idx);
+        else { toast('先点亮前一个星座', 1500); tone(220, 0.12, 'sine', 0.03); }
+        return;
+      }
+    }
+    return;
+  }
+  for (const b of G.buttons) if (inRect(p, b)){ handleButton(b.id); return; }
+  if (G.busy) return;
+  const rc = cellFromPoint(p.x, p.y);
+  if (!rc) return;
+  const cell = G.grid[rc.r][rc.c];
+  if (cell && !cell.dust){ G.dragging = true; G.pid = e.pointerId; G.chain = [{ r: rc.r, c: rc.c }]; tone(480, 0.05, 'sine', 0.02); }
+}
+function onMove(e){
+  if (!G.dragging || e.pointerId !== G.pid) return;
+  const p = toLogical(e); const rc = cellFromPoint(p.x, p.y); if (!rc) return;
+  const chain = G.chain; const last = chain[chain.length - 1];
+  if (rc.r === last.r && rc.c === last.c) return;
+  if (chain.length >= 2){
+    const prev = chain[chain.length - 2];
+    if (prev.r === rc.r && prev.c === rc.c){ chain.pop(); return; }
+  }
+  const cell = G.grid[rc.r][rc.c];
+  if (!cell || cell.dust) return;
+  if (cell.color !== G.grid[chain[0].r][chain[0].c].color) return;
+  if (Math.abs(rc.r - last.r) + Math.abs(rc.c - last.c) !== 1) return;
+  if (chain.some(function(q){ return q.r === rc.r && q.c === rc.c; })) return;
+  chain.push({ r: rc.r, c: rc.c });
+  sfxPick(chain.length);
+}
+function onUp(e){
+  if (!G.dragging) return;
+  if (e.pointerId !== undefined && e.pointerId !== G.pid) return;
+  G.dragging = false; G.pid = null;
+  const chain = G.chain;
+  if (chain.length >= 3) resolveChain(chain);
+  else G.chain = [];
+}
+cv.addEventListener('pointerdown', function(e){ e.preventDefault(); onDown(e); });
+cv.addEventListener('pointermove', function(e){ e.preventDefault(); onMove(e); });
+cv.addEventListener('pointerup', function(e){ e.preventDefault(); onUp(e); });
+cv.addEventListener('pointercancel', function(e){ onUp(e); });
+
+/* ---------- 主循环 ---------- */
+function frame(){
+  const now = nowMs();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(DPR * scale, 0, 0, DPR * scale, offX * DPR, offY * DPR);
+  drawBackground(now);
+  if (G.screen === 'home') drawHome(now); else drawPlay(now);
+  drawOverlay(now);
+  drawToast(now);
+  requestAnimationFrame(frame);
+}
+G.cards = []; G.buttons = [];
+requestAnimationFrame(frame);
+
+/* ---------- 调试接口（供自动化测试读状态/取坐标） ---------- */
+window.__debug = {
+  state: function(){
+    return { screen: G.screen, levelIdx: G.levelIdx, steps: G.steps, stepsTotal: G.stepsTotal,
+      dustCol: G.dustCol.slice(), overlay: G.overlay, chainLen: G.chain.length, busy: G.busy,
+      nodes: G.nodes.map(function(n){ return { color: n.color, lit: n.lit }; }),
+      cards: G.cards.map(function(c){ return { idx: c.idx, x: c.x, y: c.y, w: c.w, h: c.h }; }),
+      buttons: G.buttons.slice(),
+      grid: G.grid.map(function(row){ return row.map(function(cell){ return cell ? { color: cell.color, special: cell.special, dust: cell.dust } : null; }); })
+    };
+  },
+  toClient: function(x, y){ const rect = cv.getBoundingClientRect(); return { x: rect.left + offX + x * scale, y: rect.top + offY + y * scale }; },
+  cellClient: function(r, c){ const rect = cv.getBoundingClientRect(); return { x: rect.left + offX + cxOf(c) * scale, y: rect.top + offY + cyOf(r) * scale }; },
+  cardClient: function(idx){ const card = G.cards[idx]; const rect = cv.getBoundingClientRect(); return { x: rect.left + offX + (card.x + card.w / 2) * scale, y: rect.top + offY + (card.y + card.h / 2) * scale }; },
+  // 在棋盘里找一条合法星线（最长的一条，四方向同色、不重复、避开星尘）
+  findChain: function(){
+    const g = G.grid; let best = [];
+    const dirs = DIRS4;
+    function dfs(r, c, color, path, vis){
+      if (path.length > best.length) best = path.slice();
+      if (best.length >= 10) return;
+      for (const d of dirs){
+        const nr = r + d[0], nc = c + d[1];
+        if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
+        const cell = g[nr][nc];
+        if (!cell || cell.dust || cell.color !== color) continue;
+        const k = nr * COLS + nc; if (vis[k]) continue;
+        vis[k] = 1; path.push([nr, nc]); dfs(nr, nc, color, path, vis); path.pop(); vis[k] = 0;
+      }
+    }
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++){
+      const cell = g[r][c]; if (!cell || cell.dust) continue;
+      const vis = {}; vis[r * COLS + c] = 1;
+      dfs(r, c, cell.color, [[r, c]], vis);
+    }
+    return best;
+  }
+};
+</script>
+</body>
+</html>
